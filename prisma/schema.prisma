@@ -1,0 +1,395 @@
+// VibeBlog AI — Database Schema
+// Models the full pipeline: auth -> team/workspace -> media import -> AI processing -> published content -> SEO -> billing -> admin
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- Auth & Accounts ----------
+
+enum Role {
+  USER
+  ADMIN
+  OWNER
+}
+
+enum PlanTier {
+  FREE
+  PRO
+  ENTERPRISE
+}
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String    @unique
+  emailVerified DateTime?
+  image         String?
+  passwordHash  String?
+  role          Role      @default(USER)
+
+  accounts Account[]
+  sessions Session[]
+
+  workspaces   WorkspaceMember[]
+  videos       Video[]
+  apiKeys      ApiKey[]
+  auditLogs    AuditLog[]
+  notifications Notification[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([email])
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ---------- Workspaces / Teams (SaaS multi-tenancy) ----------
+
+model Workspace {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  plan      PlanTier @default(FREE)
+
+  members      WorkspaceMember[]
+  videos       Video[]
+  subscription Subscription?
+  usage        UsageRecord[]
+  webhooks     Webhook[]
+
+  storageUsedBytes BigInt @default(0)
+  aiCreditsUsed    Int    @default(0)
+  aiCreditsLimit   Int    @default(50)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+enum WorkspaceRole {
+  MEMBER
+  ADMIN
+  OWNER
+}
+
+model WorkspaceMember {
+  id          String        @id @default(cuid())
+  userId      String
+  workspaceId String
+  role        WorkspaceRole @default(MEMBER)
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@unique([userId, workspaceId])
+}
+
+// ---------- Billing ----------
+
+model Subscription {
+  id                   String   @id @default(cuid())
+  workspaceId          String   @unique
+  stripeCustomerId     String   @unique
+  stripeSubscriptionId String?  @unique
+  stripePriceId        String?
+  plan                 PlanTier @default(FREE)
+  status               String   @default("active") // active, past_due, canceled, trialing
+  currentPeriodEnd     DateTime?
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model UsageRecord {
+  id          String   @id @default(cuid())
+  workspaceId String
+  metric      String // "ai_credits" | "storage_bytes" | "videos_processed"
+  amount      Int
+  createdAt   DateTime @default(now())
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, metric, createdAt])
+}
+
+// ---------- Media Source / Import ----------
+
+enum SourceType {
+  UPLOAD
+  YOUTUBE_AUTHORIZED
+  VIMEO_AUTHORIZED
+  URL_IMPORT
+}
+
+enum ProcessingStatus {
+  PENDING
+  IMPORTING
+  TRANSCODING
+  TRANSCRIBING
+  ANALYZING
+  GENERATING_ARTICLE
+  INDEXING
+  READY
+  FAILED
+}
+
+model Video {
+  id          String     @id @default(cuid())
+  workspaceId String
+  userId      String
+  sourceType  SourceType
+  sourceUrl   String?
+
+  title       String
+  slug        String  @unique
+  description String? @db.Text
+
+  // Cloudinary / storage
+  cloudinaryPublicId String?
+  playbackUrl        String?
+  thumbnailUrl       String?
+  waveformUrl         String?
+
+  durationSeconds Int?
+  width           Int?
+  height          Int?
+  aspectRatio     String?
+  fileSizeBytes   BigInt?
+
+  status       ProcessingStatus @default(PENDING)
+  errorMessage String?
+
+  transcript Transcript?
+  analysis   AiAnalysis?
+  article    Article?
+  chapters   Chapter[]
+
+  category   Category? @relation(fields: [categoryId], references: [id])
+  categoryId String?
+  tags       TagOnVideo[]
+
+  views      Int @default(0)
+  bookmarks  Bookmark[]
+
+  publishedAt DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id])
+
+  @@index([workspaceId, status])
+  @@index([slug])
+  @@index([categoryId])
+}
+
+model Chapter {
+  id        String @id @default(cuid())
+  videoId   String
+  title     String
+  startSec  Int
+  video     Video  @relation(fields: [videoId], references: [id], onDelete: Cascade)
+
+  @@index([videoId])
+}
+
+model Transcript {
+  id        String   @id @default(cuid())
+  videoId   String   @unique
+  video     Video    @relation(fields: [videoId], references: [id], onDelete: Cascade)
+  language  String   @default("en")
+  text      String   @db.Text
+  segments  Json // [{ start, end, speaker?, text }]
+  createdAt DateTime @default(now())
+}
+
+// ---------- AI Analysis (video understanding) ----------
+
+model AiAnalysis {
+  id      String @id @default(cuid())
+  videoId String @unique
+  video   Video  @relation(fields: [videoId], references: [id], onDelete: Cascade)
+
+  summary       String   @db.Text
+  highlights    Json // string[]
+  keyTopics     Json // string[]
+  entities      Json // string[]
+  sentiment     String // positive | neutral | negative | mixed
+  language      String
+  difficulty    String // beginner | intermediate | advanced
+  contentType   String // tutorial | interview | vlog | review | news ...
+  speakerCount  Int?
+  engagementHooks Json // string[]
+  ctaDetected   Boolean  @default(false)
+
+  modelUsed  String  @default("gpt-4o")
+  tokensUsed Int?
+  createdAt  DateTime @default(now())
+}
+
+// ---------- Article (SEO content generation) ----------
+
+model Article {
+  id      String @id @default(cuid())
+  videoId String @unique
+  video   Video  @relation(fields: [videoId], references: [id], onDelete: Cascade)
+
+  seoTitle        String
+  metaDescription String
+  slug            String @unique
+  bodyMarkdown    String @db.Text
+  faq             Json // [{ question, answer }]
+  readingTimeMins Int
+
+  keywords Json // string[]
+  jsonLd   Json // schema.org structured data
+  ogTags   Json // OpenGraph key/values
+  twitterCard Json
+
+  relatedArticleIds Json // string[]
+  internalLinks     Json // [{ text, href }]
+  externalRefs      Json // [{ text, href }]
+  ctaText           String?
+
+  seoScore Int @default(0)
+  status   String @default("draft") // draft | published | archived
+
+  publishedAt DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([slug])
+}
+
+// ---------- Taxonomy ----------
+
+model Category {
+  id    String  @id @default(cuid())
+  name  String  @unique
+  slug  String  @unique
+  icon  String?
+  videos Video[]
+}
+
+model Tag {
+  id     String       @id @default(cuid())
+  name   String       @unique
+  slug   String       @unique
+  videos TagOnVideo[]
+}
+
+model TagOnVideo {
+  videoId String
+  tagId   String
+  video   Video @relation(fields: [videoId], references: [id], onDelete: Cascade)
+  tag     Tag   @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([videoId, tagId])
+}
+
+model Bookmark {
+  id      String @id @default(cuid())
+  userId  String
+  videoId String
+  video   Video  @relation(fields: [videoId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@unique([userId, videoId])
+}
+
+// ---------- SaaS infra ----------
+
+model ApiKey {
+  id         String   @id @default(cuid())
+  userId     String
+  name       String
+  keyHash    String   @unique
+  lastUsedAt DateTime?
+  createdAt  DateTime @default(now())
+  revokedAt  DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model Webhook {
+  id          String   @id @default(cuid())
+  workspaceId String
+  url         String
+  events      Json // string[] e.g. ["video.ready", "article.published"]
+  secret      String
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  action    String
+  target    String?
+  metadata  Json?
+  ip        String?
+  createdAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([action, createdAt])
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  type      String
+  title     String
+  body      String?
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, read])
+}
+
+model FeatureFlag {
+  key         String  @id
+  enabled     Boolean @default(false)
+  description String?
+  rolloutPct  Int     @default(0)
+}

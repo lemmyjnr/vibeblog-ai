@@ -1,0 +1,12 @@
+[build]
+  command = "npm run build"
+
+[build.environment]
+  NODE_VERSION = "20"
+  NEXT_TELEMETRY_DISABLED = "1"
+
+# Netlify's official Next.js Runtime plugin (auto-attached when it detects
+# Next.js) manages routing, ISR, API routes as functions, AND the publish
+# directory automatically. Do not set `publish` manually here — doing so
+# conflicts with the plugin and causes a "publish directory is pointing to
+# the base directory of your site" build failure.
